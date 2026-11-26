@@ -11,6 +11,76 @@ import hydrolib.core.dflowfm as hcdfm
 import numpy as np
 import pandas as pd
 from cht_utils.fileio.pli_file import gdf2pli, pli2gdf
+from hydrolib.core.base.file_manager import ResolveRelativeMode, file_load_context
+
+G = 9.81
+# Depth (m) used instead of shallower depths in the Riemann conversion (as in the
+# Delft3D-FLOW model maker), so that dry or very shallow points do not blow up
+RIEMANN_MINIMUM_DEPTH = 1.0
+# Boundary types supported by the model maker, and their quantity in the .ext/.bc files
+BOUNDARY_QUANTITIES = {"waterlevel": "waterlevelbnd", "riemann": "riemannbnd"}
+
+
+def _phasor(amplitude: float, phase: float) -> complex:
+    """Complex amplitude of a tidal component (NaN, e.g. on land, becomes 0)."""
+    if not (np.isfinite(amplitude) and np.isfinite(phase)):
+        return 0j
+    return amplitude * np.exp(1j * np.deg2rad(phase))
+
+
+def riemann_astro(
+    z: pd.DataFrame,
+    u: pd.DataFrame,
+    v: pd.DataFrame,
+    normal: tuple,
+    depth: float,
+) -> pd.DataFrame:
+    """Astronomic components of a D-Flow FM Riemann boundary (``riemannbnd``).
+
+    D-Flow FM imposes ``u + sqrt(g/h) zeta = sqrt(g/h) (2 zeta_b - zeta_0)`` at a
+    Riemann boundary (``s1nod.f90``), with ``u`` the velocity into the model,
+    ``zeta_0`` the initial water level and ``zeta_b`` the value in the .bc file.
+    For a tide with water level ``zeta`` and velocity ``u_n`` (into the model) this
+    gives ``zeta_b = zeta_0 + (zeta - zeta_0 + u_n sqrt(h/g)) / 2``: each tidal
+    constituent is the half of the combined phasor, and A0 is kept as is (assuming
+    the initial water level equals the mean level).
+
+    Parameters
+    ----------
+    z : pd.DataFrame
+        Water level constituents (index constituent; columns ``amplitude`` in m and
+        ``phase`` in degrees).
+    u, v : pd.DataFrame
+        Eastward and northward velocity constituents (m/s), same layout. NaN
+        (no data, e.g. land) counts as zero.
+    normal : tuple of float
+        Unit vector (east, north) pointing into the model.
+    depth : float
+        Still water depth (m, positive down) at the point.
+
+    Returns
+    -------
+    pd.DataFrame
+        Constituents of ``zeta_b`` (``amplitude`` in m, ``phase`` in degrees).
+    """
+    h = max(float(depth), RIEMANN_MINIMUM_DEPTH) if np.isfinite(depth) else RIEMANN_MINIMUM_DEPTH
+    factor = np.sqrt(h / G)
+    nx, ny = normal
+    amplitude = []
+    phase = []
+    for constituent, row in z.iterrows():
+        if str(constituent).upper() == "A0":
+            amplitude.append(row["amplitude"])
+            phase.append(row["phase"])
+            continue
+        un = 0j
+        for df, n in ((u, nx), (v, ny)):
+            if constituent in df.index:
+                un += n * _phasor(df.loc[constituent, "amplitude"], df.loc[constituent, "phase"])
+        r = 0.5 * (_phasor(row["amplitude"], row["phase"]) + factor * un)
+        amplitude.append(abs(r))
+        phase.append(np.mod(np.rad2deg(np.angle(r)), 360.0))
+    return pd.DataFrame({"amplitude": amplitude, "phase": phase}, index=z.index)
 
 
 class Delft3DFMBoundaryConditions:
@@ -30,6 +100,127 @@ class Delft3DFMBoundaryConditions:
         self.bcafile = "waterlevel_astro.bc"
         self.gdf_points = gpd.GeoDataFrame()  # Contains the tide points
         self.bzsfile = "waterlevel_timeseries.bc"
+        # "waterlevel" (waterlevelbnd) or "riemann" (riemannbnd)
+        self.boundary_type = "waterlevel"
+
+    @property
+    def quantity(self) -> str:
+        """Quantity of the boundary in the .ext and .bc files."""
+        return BOUNDARY_QUANTITIES[self.boundary_type]
+
+    def set_boundary_type(self, boundary_type: str) -> None:
+        """Set the boundary type and the matching astronomic file name.
+
+        Parameters
+        ----------
+        boundary_type : str
+            ``"waterlevel"`` (``waterlevel_astro.bc``) or ``"riemann"``
+            (``riemann_astro.bc``).
+        """
+        if boundary_type not in BOUNDARY_QUANTITIES:
+            raise ValueError(
+                f"Unknown boundary type '{boundary_type}'; use one of "
+                f"{list(BOUNDARY_QUANTITIES)}"
+            )
+        self.boundary_type = boundary_type
+        self.bcafile = f"{boundary_type}_astro.bc"
+
+    def _point_lines(self) -> list:
+        """Coordinates of each boundary line part, in the order of ``gdf_points``."""
+        parts = []
+        for geom in self.gdf.geometry:
+            if geom.geom_type == "LineString":
+                parts.append(np.asarray(geom.coords)[:, :2])
+            elif geom.geom_type == "MultiLineString":
+                parts += [np.asarray(p.coords)[:, :2] for p in geom.geoms]
+        return parts
+
+    def inward_normals(self) -> np.ndarray:
+        """Unit normal (east, north) pointing into the model at every boundary point.
+
+        The normal is perpendicular to the boundary line (central differences along
+        each line part). It points to the side of the nearest mesh face centre.
+        In geographic coordinates the longitude differences are scaled with
+        cos(latitude), so that the normal is in true east/north components.
+
+        Returns
+        -------
+        np.ndarray
+            Array of shape (number of points, 2).
+        """
+        from scipy.spatial import cKDTree
+
+        geographic = self.model.crs is not None and self.model.crs.is_geographic
+        xf, yf = self.model.grid.data.grid.face_coordinates.T
+        tree = cKDTree(np.c_[xf, yf])
+        normals = []
+        for xy in self._point_lines():
+            n = len(xy)
+            if n < 2:
+                normals += [np.array([np.nan, np.nan])] * n
+                continue
+            tangent = np.gradient(xy, axis=0)
+            scale = np.cos(np.deg2rad(xy[:, 1])) if geographic else np.ones(n)
+            tx, ty = tangent[:, 0] * scale, tangent[:, 1]
+            nrm = np.c_[-ty, tx]
+            nrm /= np.maximum(np.hypot(nrm[:, 0], nrm[:, 1]), 1e-30)[:, None]
+            _, iface = tree.query(xy)
+            to_face = np.c_[(xf[iface] - xy[:, 0]) * scale, yf[iface] - xy[:, 1]]
+            flip = np.sum(nrm * to_face, axis=1) < 0.0
+            nrm[flip] *= -1.0
+            normals += list(nrm)
+        return np.array(normals).reshape(-1, 2)
+
+    def depth_at_points(self) -> np.ndarray:
+        """Still water depth (m, positive down) at the boundary points (nearest mesh node).
+
+        Raises
+        ------
+        ValueError
+            If the mesh has no bed levels (``mesh2d_node_z``).
+        """
+        from scipy.spatial import cKDTree
+
+        data = self.model.grid.data
+        if data is None or "mesh2d_node_z" not in data:
+            raise ValueError("The mesh has no bathymetry; generate the bathymetry first.")
+        grid = data.grid
+        tree = cKDTree(np.c_[grid.node_x, grid.node_y])
+        xy = np.c_[self.gdf_points.geometry.x, self.gdf_points.geometry.y]
+        _, inode = tree.query(xy)
+        return -np.asarray(data["mesh2d_node_z"].values)[inode]
+
+    def set_riemann_astro(self, velocity_u: list, velocity_v: list) -> list:
+        """Turn the water level constituents in ``gdf_points["astro"]`` into Riemann ones.
+
+        Parameters
+        ----------
+        velocity_u, velocity_v : list of pd.DataFrame
+            Eastward and northward velocity constituents (m/s) at every boundary
+            point, in the order of ``gdf_points``.
+
+        Returns
+        -------
+        list of str
+            Names of the points without velocity data (all NaN, e.g. on land);
+            their velocity is taken as zero.
+        """
+        normals = self.inward_normals()
+        depths = self.depth_at_points()
+        missing = []
+        astro = []
+        for ip, (_, point) in enumerate(self.gdf_points.iterrows()):
+            u, v = velocity_u[ip], velocity_v[ip]
+            if u["amplitude"].isna().all() and v["amplitude"].isna().all():
+                missing.append(point["name"])
+            normal = normals[ip]
+            if not np.all(np.isfinite(normal)):
+                normal = (0.0, 0.0)
+            astro.append(riemann_astro(point["astro"], u, v, normal, depths[ip]))
+        for index, df in zip(self.gdf_points.index, astro):
+            self.gdf_points.at[index, "astro"] = df  # noqa: PD008
+        self.set_boundary_type("riemann")
+        return missing
 
     def generate_bnd(
         self,
@@ -128,6 +319,7 @@ class Delft3DFMBoundaryConditions:
             return
 
         filename = os.path.join(self.model.path, self.bcafile)
+        quantity = self.quantity
 
         with open(filename, "w") as fid:
             for ip, point in self.gdf_points.iterrows():
@@ -138,9 +330,9 @@ class Delft3DFMBoundaryConditions:
                 fid.write("Function                        = astronomic\n")
                 fid.write("Quantity                        = astronomic component\n")
                 fid.write("Unit                            = -\n")
-                fid.write("Quantity                        = waterlevelbnd amplitude\n")
+                fid.write(f"Quantity                        = {quantity} amplitude\n")
                 fid.write("Unit                            = m\n")
-                fid.write("Quantity                        = waterlevelbnd phase\n")
+                fid.write(f"Quantity                        = {quantity} phase\n")
                 fid.write("Unit                            = deg\n")
                 for constituent, row in astro.iterrows():
                     fid.write(
@@ -216,8 +408,11 @@ class Delft3DFMBoundaryConditions:
 
         if forcingtype == "bca":
             forcingfile = self.bcafile
+            # Water level or Riemann, depending on the boundary type
+            quantity = self.quantity
         elif forcingtype == "bzs":
             forcingfile = self.bzsfile
+            quantity = "waterlevelbnd"
 
         if not self.model.input.external_forcing.extforcefilenew:
             self.model.input.external_forcing.extforcefilenew = hcdfm.ExtModel()
@@ -225,14 +420,29 @@ class Delft3DFMBoundaryConditions:
                 ext_file_new
             )
 
-        boundary_object = hcdfm.Boundary(
-            quantity="waterlevelbnd",
-            locationfile=poly_file,
-            forcingfile=forcingfile,
-        )
-        self.model.input.external_forcing.extforcefilenew.boundary.append(
-            boundary_object
-        )
+        # Replace an earlier boundary on the same polyline (e.g. generated before,
+        # or with another type), rather than adding a second one
+        ext = self.model.input.external_forcing.extforcefilenew
+        ext.boundary = [
+            b
+            for b in ext.boundary
+            if _file_name(b.locationfile) != os.path.basename(str(poly_file))
+        ]
+
+        # D-Flow FM reads the files in the .ext file relative to the .ext file, so
+        # write relative paths (the model can then be moved or run elsewhere).
+        # hydrolib checks the files on construction; resolve them against the
+        # .ext folder rather than the working directory.
+        ext_dir = os.path.dirname(os.path.abspath(str(ext_file_new)))
+        forcing_path = os.path.join(self.model.path, forcingfile)
+        with file_load_context() as context:
+            context.push_new_parent(Path(ext_dir), ResolveRelativeMode.ToParent)
+            boundary_object = hcdfm.Boundary(
+                quantity=quantity,
+                locationfile=_relative_path(poly_file, ext_dir),
+                forcingfile=_relative_path(forcing_path, ext_dir),
+            )
+        ext.boundary.append(boundary_object)
 
         self.model.input.external_forcing.extforcefilenew.save(
             filepath=ext_file_new, path_style="windows"
@@ -322,6 +532,20 @@ class Delft3DFMBoundaryConditions:
         self.gdf_points["timeseries"] = self.gdf_points["timeseries"].astype(object)
         df = pd.DataFrame({"wl": wl}, index=times)
         self.gdf_points["timeseries"] = [df.copy() for _ in range(len(self.gdf_points))]
+
+
+def _relative_path(path: str, start: str) -> str:
+    """*path* relative to *start* (forward slashes), or absolute on another drive."""
+    try:
+        return os.path.relpath(os.path.abspath(str(path)), start).replace("\\", "/")
+    except ValueError:
+        return os.path.abspath(str(path))
+
+
+def _file_name(file_model) -> str:
+    """Base name of a hydrolib file reference (file model, path or string)."""
+    path = getattr(file_model, "filepath", file_model)
+    return os.path.basename(str(path)) if path else ""
 
 
 def mline2point(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:

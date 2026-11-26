@@ -113,10 +113,13 @@ class Delft3DFM:
             # Also load the water-level boundary polyline into
             # ``boundary_conditions`` (used by DelftDashboard).
             for bnd in self.boundary:
-                if bnd.quantity == "waterlevelbnd" and bnd.locationfile:
+                if bnd.quantity in ("waterlevelbnd", "riemannbnd") and bnd.locationfile:
                     loc_file = os.path.join(self.path, bnd.locationfile)
                     if os.path.exists(loc_file):
                         self.boundary_conditions.load_bnd(file_name=loc_file)
+                    self.boundary_conditions.set_boundary_type(
+                        "riemann" if bnd.quantity == "riemannbnd" else "waterlevel"
+                    )
                     break
 
         # Observation points
