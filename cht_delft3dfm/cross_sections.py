@@ -25,8 +25,10 @@ class Delft3DFMCrossSections:
     def read(self) -> None:
         """Read cross sections from the file referenced in the model input.
 
-        Does nothing if no cross-section file is configured.
+        Without a cross-section file in the model input there are no cross
+        sections (also when this object held cross sections before).
         """
+        self.gdf = gpd.GeoDataFrame()
         if not self.model.input.output.crsfile:
             return
 
@@ -45,6 +47,9 @@ class Delft3DFMCrossSections:
         if not self.model.input.output.crsfile:
             return
         if len(self.gdf.index) == 0:
+            # No cross sections: the model must not keep reading the file of
+            # the ones that were removed
+            self.model.input.output.crsfile = None
             return
 
         filename = os.path.join(

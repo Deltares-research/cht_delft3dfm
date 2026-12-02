@@ -67,6 +67,16 @@ class Delft3DFMGrid:
         self.type = next(iter(self.data.sizes))
         self.nr_cells = self.data.sizes[self.type]
         self.get_exterior()
+        # What build() sets and the refinement, connect and delete methods use,
+        # so that a grid that was read can be worked on like one that was built
+        try:
+            xmin, ymin, xmax, ymax = [float(v) for v in self.data.grid.bounds]
+            self.lon_min, self.lat_min, self.lon_max, self.lat_max = xmin, ymin, xmax, ymax
+            self.mk = self.data.grid.meshkernel
+        except Exception as e:
+            print(f"Could not prepare the grid for editing: {e}")
+        if self.min_edge_size is None:
+            self.min_edge_size = 500
         # xugrid >= 0.15.3 renamed ``projected`` to ``is_projected``
         grid = self.data.grid
         is_projected = getattr(grid, "is_projected", None)

@@ -26,8 +26,10 @@ class Delft3DFMObservationPoints:
     def read(self) -> None:
         """Read observation points from all files listed in the model input.
 
-        Does nothing if no observation-point file is configured.
+        Without an observation-point file in the model input there are no
+        observation points (also when this object held points before).
         """
+        self.gdf = gpd.GeoDataFrame()
         if not self.model.input.output.obsfile:
             return
 
@@ -40,7 +42,7 @@ class Delft3DFMObservationPoints:
         for file_name in file_list:
             if not os.path.exists(file_name):
                 print(f"Warning : file {file_name} does not exist !")
-                return
+                continue
             df = pd.read_csv(
                 file_name,
                 index_col=False,
@@ -56,7 +58,8 @@ class Delft3DFMObservationPoints:
                 point = shapely.geometry.Point(x, y)
                 d = {"name": name, "long_name": None, "geometry": point}
                 gdf_list.append(d)
-        self.gdf = gpd.GeoDataFrame(gdf_list, crs=self.model.crs)
+        if gdf_list:
+            self.gdf = gpd.GeoDataFrame(gdf_list, crs=self.model.crs)
 
     def write(self, file_name: Optional[str] = None) -> None:
         """Write observation points to file.
@@ -68,6 +71,10 @@ class Delft3DFMObservationPoints:
             input configuration.
         """
         if len(self.gdf.index) == 0:
+            # No points: the model must not keep reading the file of the
+            # points that were removed
+            if not file_name:
+                self.model.input.output.obsfile = None
             return
 
         if not file_name:

@@ -26,8 +26,10 @@ class Delft3DFMThinDams:
     def read(self) -> None:
         """Read thin dams from the file referenced in the model input.
 
-        Does nothing if no thin-dam file is configured.
+        Without a thin-dam file in the model input there are no thin dams
+        (also when this object held thin dams before).
         """
+        self.gdf = gpd.GeoDataFrame()
         if not self.model.input.geometry.thindamfile:
             return
 
@@ -46,6 +48,9 @@ class Delft3DFMThinDams:
         if not self.model.input.geometry.thindamfile:
             return
         if len(self.gdf.index) == 0:
+            # No thin dams: the model must not keep reading the file of the
+            # ones that were removed
+            self.model.input.geometry.thindamfile = None
             return
 
         filename = os.path.join(
