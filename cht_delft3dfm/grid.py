@@ -62,6 +62,13 @@ class Delft3DFMGrid:
             file_name = os.path.join(
                 self.model.path, self.model.input.geometry.netfile.filepath
             )
+        elif not os.path.isabs(file_name) and getattr(self.model, "path", None):
+            # A name from the model input is relative to the folder of the
+            # model, not to the working directory: a model that is opened from
+            # another folder got the grid file of the working directory
+            in_model_folder = os.path.join(self.model.path, file_name)
+            if os.path.exists(in_model_folder):
+                file_name = in_model_folder
         self.data = xu.open_dataset(file_name)
         self.data.close()
         self.type = next(iter(self.data.sizes))

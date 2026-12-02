@@ -94,3 +94,25 @@ def test_grid_that_is_read_can_be_refined(tmp_path):
     polygon = gpd.GeoDataFrame(geometry=[box(0.3, 50.3, 0.6, 50.6)], crs=4326)
     other.grid.refine_polygon(polygon)
     assert other.grid.data.grid.n_face > n_built
+
+
+def test_grid_is_read_from_the_folder_of_the_model(tmp_path):
+    """Not from the working directory, which can have a grid file of its own."""
+    here, there = tmp_path / "here", tmp_path / "there"
+    for folder, cells in ((here, 4), (there, 8)):
+        folder.mkdir()
+        os.chdir(folder)
+        model = _model(folder)
+        model.grid.build(x0=0.0, y0=0.0, nmax=cells, mmax=cells, dx=0.1, dy=0.1)
+        model.input.geometry.netfile.filepath = "flow_net.nc"
+        model.grid.write()
+        model.write_input_file(str(folder / "flow.mdu"))
+    built = model.grid.data.grid.n_face
+
+    # the working directory is the folder of the small model
+    os.chdir(here)
+    other = _model(there)
+    other.read_input_file(str(there / "flow.mdu"))
+    other.read_attribute_files()
+    assert other.grid.data.grid.n_face == built
+
